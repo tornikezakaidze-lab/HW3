@@ -1,9 +1,11 @@
 import os
+import time
 import chromadb
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
+from google.genai.errors import ServerError
 
 # 1. გარემოს ცვლადები და კლიენტი
 load_dotenv()
@@ -30,7 +32,6 @@ SYSTEM_INSTRUCTION = """შენ ხარ კომპანიის ში�
 
 def search_docs(question: str, top_k: int = 3) -> dict:
     """ეძებს top_k ყველაზე მსგავს ფრაგმენტს ChromaDB-ში."""
-    # კითხვის გარდაქმნა ვექტორად RETRIEVAL_QUERY პარამეტრით
     emb_res = client.models.embed_content(
         model=EMBED_MODEL,
         contents=[question],
@@ -58,7 +59,7 @@ def build_context(hits: dict) -> str:
 
 
 def ask_rag(question: str, top_k: int = 3) -> tuple[dict, Answer]:
-    """ასრულებს სრულ RAG ციკლს: ძებნა + სტრუქტურირებული პასუხის გენერაცია."""
+    """ასრულებს სრულ RAG ციკლს: ძებნა + სტრუქტურირებული პასუხის გენერაცია (Retry დაცვით)."""
     hits = search_docs(question, top_k=top_k)
     context_str = build_context(hits)
 
@@ -67,23 +68,29 @@ def ask_rag(question: str, top_k: int = 3) -> tuple[dict, Answer]:
         f"<კითხვა>\n{question}\n</კითხვა>"
     )
 
-    response = client.models.generate_content(
-        model=GEN_MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            response_mime_type="application/json",
-            response_schema=Answer,
-            temperature=0.1,
-        )
-    )
+    # 503 სერვერის გადატვირთვისგან დაცვა (მაქსიმუმ 4 ცდა)
+    for attempt in range(4):
+        try:
+            response = client.models.generate_content(
+                model=GEN_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_INSTRUCTION,
+                    response_mime_type="application/json",
+                    response_schema=Answer,
+                    temperature=0.1,
+                )
+            )
+            parsed_answer = Answer.model_validate_json(response.text)
+            return hits, parsed_answer
+        except ServerError as e:
+            if attempt < 3:
+                print(f"  [სერვერი დროებით გადატვირთულია (503), ველოდები 3 წამს და ვცდი თავიდან...]")
+                time.sleep(3)
+            else:
+                raise e
 
-    # Pydantic ობიექტად პარსინგი
-    parsed_answer = Answer.model_validate_json(response.text)
-    return hits, parsed_answer
 
-
-# ერთი საცდელი კითხვის გაშვება შესამოწმებლად
 if __name__ == "__main__":
     test_q = "რამდენი დღე შვებულება მეკუთვნის წელიწადში?"
     hits, res = ask_rag(test_q)
